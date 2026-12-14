@@ -30,7 +30,7 @@ python run.py
 
 1. 到 [阿里云百炼控制台](https://bailian.console.aliyun.com/) 创建 API Key；
 2. 界面「④ AI 配置（可选）」里展开配置，粘 Key；
-3. 点「填入百炼默认配置」会自动补好 Base URL `https://dashscope.aliyuncs.com/compatible-mode/v1`、聊天模型 `qwen-plus`、图像模型 `qwen-image-3.0`。
+3. 点「填入百炼默认配置」会自动补好 Base URL `https://dashscope.aliyuncs.com/compatible-mode/v1`、聊天模型 `qwen-flash`、图像模型 `qwen-image-2.1-turbo`。
 
 生成方式选「AI 精修成 3D 立体」，重绘风格默认「忠实原样」。
 
@@ -39,6 +39,12 @@ python run.py
 - 左键拖动桌宠，点击有互动反应，右键菜单可聊天、走路、挥手、跳舞、跳跃、做动作、编辑骨骼、关闭。
 - 「像素风格」可切成像素化 / 8bit 复古，大小实时预览。
 - 历史桌宠自动保存到 `~/.desktop-pet/`，可随时重启或删除。
+
+## 用哪个模型最省钱
+
+- 生图：**qwen-image-2.1-turbo，0.1 元/张**（送 10 张免费额度），支持图生图，面板里默认就是它；旧模型 qwen-image-3.0 约 0.2 元/张，贵一倍。
+- 聊天：**qwen-flash**，比 qwen-plus 便宜，闲聊足够用。
+- 如果账号没开通 turbo，程序会依次回退到 qwen-image-3.0 → qwen-image-2.0，都是能带参考图的模型。
 
 ## 常见错误
 

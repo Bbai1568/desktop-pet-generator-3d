@@ -821,7 +821,7 @@ class MainWindow(QWidget):
         form.addRow(_field_label("聊天模型", self), self.ed_model)
 
         self.ed_image_model = QLineEdit(getattr(self.cfg, "image_model", ""), self)
-        self.ed_image_model.setPlaceholderText("qwen-image-3.0（3D 重绘 / 动作帧用）")
+        self.ed_image_model.setPlaceholderText("qwen-image-2.1-turbo（0.1 元/张，3D 重绘用）")
         form.addRow(_field_label("图像模型", self), self.ed_image_model)
         ab.addLayout(form)
 
@@ -1056,16 +1056,16 @@ class MainWindow(QWidget):
         self._on_mode_change()
 
     def _use_default_provider(self):
-        """一键填入百炼默认配置（只填地址/模型，Key 仍由用户自己粘）。"""
+        """一键填入百炼最省钱的默认配置（qwen-flash 聊天 + qwen-image-2.1-turbo 生图）。"""
         self.ed_base.setText("https://dashscope.aliyuncs.com/compatible-mode/v1")
-        if self.ed_model.findText("qwen-plus") < 0:
-            self.ed_model.addItem("qwen-plus")
-        self.ed_model.setCurrentText("qwen-plus")
-        self.ed_image_model.setText("qwen-image-3.0")
+        if self.ed_model.findText("qwen-flash") < 0:
+            self.ed_model.addItem("qwen-flash")
+        self.ed_model.setCurrentText("qwen-flash")
+        self.ed_image_model.setText("qwen-image-2.1-turbo")
         self._sync_provider_ui()
         if self.rb_ai.isEnabled():
             self.rb_ai.setChecked(True)
-        self._set_status("已填入百炼默认配置，把 Key 粘到下框就能用", "done")
+        self._set_status("已填入最省钱配置：qwen-flash + qwen-image-2.1-turbo", "done")
 
     def _current_cfg(self):
         from . import providers

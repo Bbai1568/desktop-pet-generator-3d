@@ -46,11 +46,15 @@ _FALLBACK_HINTS = (
 
 
 class ImageGenError(ValueError):
-    """图像生成失败。fallback_ok=True 表示可以退回本地抠图继续生成。"""
+    """图像生成失败。fallback_ok=True 表示可以退回本地抠图继续生成。
 
-    def __init__(self, message: str, fallback_ok: bool = False):
+    kind: account=账号欠费/受限, auth=Key 问题, model=模型不存在/不支持, rate=限流, other=其它
+    """
+
+    def __init__(self, message: str, fallback_ok: bool = False, kind: str = "other"):
         super().__init__(message)
         self.fallback_ok = fallback_ok
+        self.kind = kind
 
 
 def _classify_error(status: int, body: str, code: str = "") -> ImageGenError:
@@ -61,16 +65,17 @@ def _classify_error(status: int, body: str, code: str = "") -> ImageGenError:
             "百炼账号当前不可用（欠费 / 额度用尽 / 被限制访问）。\n"
             "去 bailian.console.aliyun.com 查看账号状态、充值或换一个 Key 后再用「AI 精修」。\n"
             "这次先用本地抠图继续生成。",
-            fallback_ok=True,
+            fallback_ok=True, kind="account",
         )
     if status == 401 or "invalid api-key" in raw or "invalidapikey" in raw:
-        return ImageGenError("API Key 无效或已过期，换一个新的 Key 再试。")
+        return ImageGenError("API Key 无效或已过期，换一个新的 Key 再试。", kind="auth")
     if status == 429 or "rate limit" in raw or "throttl" in raw:
-        return ImageGenError("请求太频繁被限流了，等一分钟再试，或把动作帧数量调少一点。")
-    if status == 404 or "not support" in raw or "invalid model" in raw:
+        return ImageGenError("请求太频繁被限流了，等一分钟再试，或把动作帧数量调少一点。", kind="rate")
+    if status == 404 or "not support" in raw or "invalid model" in raw or "model not found" in raw:
         return ImageGenError(
             f"接口或模型不支持（HTTP {status}）。检查「图像模型」是否填对，"
-            "百炼要用 qwen-image-3.0 这类支持生图的模型。"
+            "百炼要用 qwen-image-2.1-turbo / qwen-image-3.0 这类支持生图的模型。",
+            kind="model",
         )
     return ImageGenError(f"图像生成失败（HTTP {status}）：{(code or body or '无返回内容')[:200]}")
 
@@ -110,7 +115,8 @@ def _post_json(url, headers, payload, timeout):
         )
 
 
-def _dashscope_generate(cfg, prompt: str, ref_path: str = None) -> bytes:
+def _dashscope_generate(cfg, prompt: str, ref_path: str = None,
+                        model: str = "") -> bytes:
     """百炼原生接口生成一张图（可带参考图）。返回 PNG 字节。"""
     content = []
     if ref_path:
@@ -118,7 +124,7 @@ def _dashscope_generate(cfg, prompt: str, ref_path: str = None) -> bytes:
     content.append({"text": prompt})
 
     payload = {
-        "model": getattr(cfg, "image_model", "") or "qwen-image-3.0",
+        "model": model or getattr(cfg, "image_model", "") or "qwen-image-2.1-turbo",
         "input": {"messages": [{"role": "user", "content": content}]},
     }
     headers = {
@@ -189,11 +195,30 @@ def _openai_generate(cfg, prompt: str) -> bytes:
     raise ValueError("图像生成失败：无返回数据")
 
 
+# 百炼里能带参考图、又便宜的图像模型（按价格从低到高）
+IMAGE_FALLBACK_MODELS = ["qwen-image-2.1-turbo", "qwen-image-3.0", "qwen-image-2.0"]
+
+
 def _generate(cfg, prompt: str, ref_path: str = None) -> bytes:
+    """生成一张图。百炼下若模型没权限，自动按价格顺序换可用模型再试。"""
     api = getattr(cfg, "image_api", "openai")
-    if api == "dashscope":
-        return _dashscope_generate(cfg, prompt, ref_path)
-    return _openai_generate(cfg, prompt)
+    if api != "dashscope":
+        return _openai_generate(cfg, prompt)
+
+    main_model = getattr(cfg, "image_model", "") or IMAGE_FALLBACK_MODELS[0]
+    chain = [main_model] + [m for m in IMAGE_FALLBACK_MODELS if m != main_model]
+    tried = []
+    for model in chain:
+        try:
+            return _dashscope_generate(cfg, prompt, ref_path, model=model)
+        except ImageGenError as e:
+            if getattr(e, "kind", "") != "model":
+                raise
+            tried.append(model)
+    raise ImageGenError(
+        "这些图像模型当前账号都用不了：" + "、".join(tried) +
+        "。检查「图像模型」名字，或确认账号已开通该模型。"
+    )
 
 
 def restyle_3d(cfg, src_path: str) -> bytes:

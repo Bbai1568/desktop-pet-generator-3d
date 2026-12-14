@@ -16,8 +16,8 @@ class Config:
     # 图像生成用来把上传的形象重绘成 3D 立体风格，以及生成动作帧
     base_url: str = "https://dashscope.aliyuncs.com/compatible-mode/v1"
     api_key: str = ""
-    model: str = "qwen-plus"                # 聊天模型
-    image_model: str = "qwen-image-3.0"     # 图像模型（3D 重绘 / 动作帧）
+    model: str = "qwen-flash"               # 聊天模型（最便宜的文本模型）
+    image_model: str = "qwen-image-2.1-turbo"  # 图像模型（3D 重绘 / 动作帧，0.1 元/张）
     image_api: str = "dashscope"            # 图像接口协议：dashscope / openai
     image_api_key: str = ""                 # 留空则复用 api_key
     stylize3d: bool = True                  # 生成时先重绘成 3D 立体风格

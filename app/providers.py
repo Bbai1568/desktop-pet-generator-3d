@@ -24,9 +24,9 @@ PROVIDERS = [
     {
         "keywords": ["dashscope", "aliyuncs", "tongyi", "qwen"],
         "name": "通义千问 / 百炼",
-        "default": "qwen-plus",
+        "default": "qwen-flash",
         "models": [
-            "qwen-plus", "qwen-max", "qwen-turbo", "qwen-long",
+            "qwen-flash", "qwen-plus", "qwen-max", "qwen-turbo", "qwen-long",
             "qwen3-vl-plus", "qwen-vl-plus", "qwen-vl-max",
             "qwen3-32b", "qwen3-235b-a22b", "qwen2.5-72b-instruct",
         ],
