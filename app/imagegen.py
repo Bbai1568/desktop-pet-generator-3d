@@ -13,6 +13,19 @@ import requests
 DASHSCOPE_URL = (
     "https://dashscope.aliyuncs.com/api/v1/services/aigc/multimodal-generation/generation"
 )
+DASHSCOPE_PATH = "/api/v1/services/aigc/multimodal-generation/generation"
+
+
+def _dashscope_url(cfg) -> str:
+    """图像接口地址：新账号给了业务空间专属域名（ws-xxx.maas.aliyuncs.com）时用它。
+
+    百炼的 DashScope 公共域名在逐步迁移，专属域名的原生接口路径同样在 /api/v1 下。
+    """
+    base = (getattr(cfg, "base_url", "") or "").rstrip("/")
+    if "maas.aliyuncs.com" in base:
+        host = base.split("/compatible-mode")[0].split("/api/v1")[0]
+        return host + DASHSCOPE_PATH
+    return DASHSCOPE_URL
 
 # 忠实版：只加 3D 立体渲染，脸和头发尽量一比一复刻原图
 FAITHFUL_3D_PROMPT = (
@@ -133,7 +146,7 @@ def _dashscope_generate(cfg, prompt: str, ref_path: str = None,
     }
 
     try:
-        r = requests.post(DASHSCOPE_URL, headers=headers, json=payload, timeout=300)
+        r = requests.post(_dashscope_url(cfg), headers=headers, json=payload, timeout=300)
     except requests.RequestException as e:
         raise ValueError(f"网络请求失败：{e}")
 
