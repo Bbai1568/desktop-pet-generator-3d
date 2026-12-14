@@ -38,6 +38,43 @@ RESTYLE_3D_PROMPT = FAITHFUL_3D_PROMPT
 
 ACTION_PHASES = ["起始姿势", "动作中段", "动作高潮", "收尾姿势"]
 
+# 能被"降级成本地抠图"兜住的错误关键词：账号欠费、被限制、额度不足
+_FALLBACK_HINTS = (
+    "overdue", "arrearage", "access denied", "good standing", "insufficient",
+    "quota", "balance", "not enough", "payment", "recharge", "disabled",
+)
+
+
+class ImageGenError(ValueError):
+    """图像生成失败。fallback_ok=True 表示可以退回本地抠图继续生成。"""
+
+    def __init__(self, message: str, fallback_ok: bool = False):
+        super().__init__(message)
+        self.fallback_ok = fallback_ok
+
+
+def _classify_error(status: int, body: str, code: str = "") -> ImageGenError:
+    """把服务商返回的错误翻译成人话，并标出能不能退回本地生成。"""
+    raw = f"{code} {body}".lower()
+    if any(k in raw for k in _FALLBACK_HINTS):
+        return ImageGenError(
+            "百炼账号当前不可用（欠费 / 额度用尽 / 被限制访问）。\n"
+            "去 bailian.console.aliyun.com 查看账号状态、充值或换一个 Key 后再用「AI 精修」。\n"
+            "这次先用本地抠图继续生成。",
+            fallback_ok=True,
+        )
+    if status == 401 or "invalid api-key" in raw or "invalidapikey" in raw:
+        return ImageGenError("API Key 无效或已过期，换一个新的 Key 再试。")
+    if status == 429 or "rate limit" in raw or "throttl" in raw:
+        return ImageGenError("请求太频繁被限流了，等一分钟再试，或把动作帧数量调少一点。")
+    if status == 404 or "not support" in raw or "invalid model" in raw:
+        return ImageGenError(
+            f"接口或模型不支持（HTTP {status}）。检查「图像模型」是否填对，"
+            "百炼要用 qwen-image-3.0 这类支持生图的模型。"
+        )
+    return ImageGenError(f"图像生成失败（HTTP {status}）：{(code or body or '无返回内容')[:200]}")
+
+
 
 def _data_url(path: str) -> str:
     with open(path, "rb") as f:
@@ -96,12 +133,14 @@ def _dashscope_generate(cfg, prompt: str, ref_path: str = None) -> bytes:
 
     if r.status_code != 200:
         msg = r.text[:300]
+        code = ""
         try:
             obj = r.json()
-            msg = obj.get("message") or obj.get("code") or msg
+            code = obj.get("code") or ""
+            msg = obj.get("message") or msg
         except Exception:
             pass
-        raise ValueError(f"图像生成失败（HTTP {r.status_code}）：{msg}")
+        raise _classify_error(r.status_code, msg, code)
 
     data = r.json()
     choices = data.get("output", {}).get("choices", [])

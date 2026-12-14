@@ -369,11 +369,19 @@ class Worker(QThread):
 
                 # 第二步：拿这张干净角色图，重画成有体积感、光影的 3D 立体风
                 self.stage.emit("正在重绘成 3D 立体形象（约 10~40 秒）…")
-                img_bytes = imagegen.restyle_3d(self.cfg, ref_path)
-                tmp_path = os.path.join(cfgmod.CONFIG_DIR, "_stylized.png")
-                with open(tmp_path, "wb") as f:
-                    f.write(img_bytes)
-                src_path = tmp_path
+                try:
+                    img_bytes = imagegen.restyle_3d(self.cfg, ref_path)
+                except imagegen.ImageGenError as e:
+                    if not getattr(e, "fallback_ok", False):
+                        raise
+                    # 账号欠费/额度不够：不整单失败，退回本地抠图继续生成
+                    info["note"] = str(e).replace("\n", " ")
+                    self.stage.emit("AI 精修不可用，已改用本地抠图生成…")
+                else:
+                    tmp_path = os.path.join(cfgmod.CONFIG_DIR, "_stylized.png")
+                    with open(tmp_path, "wb") as f:
+                        f.write(img_bytes)
+                    src_path = tmp_path
 
             stage = "正在生成像素风抠图…" if self.pixelate else "正在抠图…"
             self.stage.emit(stage)
@@ -1129,7 +1137,12 @@ class MainWindow(QWidget):
     def _on_done(self, info):
         self.btn_gen.setEnabled(True)
         self.btn_pick.setEnabled(True)
-        self._set_status("✅ 完成！桌宠已启动", "done")
+        note = info.get("note", "")
+        if note:
+            self._set_status("已用本地生成（AI 精修没生效，见提示）", "done")
+            QMessageBox.information(self, "AI 精修没生效", note)
+        else:
+            self._set_status("完成！桌宠已启动", "done")
 
         cfg = self._current_cfg()
         cfg.name = info.get("name", "小宠物")
