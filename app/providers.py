@@ -17,16 +17,23 @@ PROVIDERS = [
         "name": "DeepSeek",
         "default": "deepseek-chat",
         "models": ["deepseek-chat", "deepseek-reasoner"],
+        # DeepSeek 只提供文本对话：不支持图片识别（视觉），也没有图像生成接口
+        "vision": False,
+        "image_gen": False,
     },
     {
         "keywords": ["dashscope", "aliyuncs", "tongyi", "qwen"],
-        "name": "通义千问",
+        "name": "通义千问 / 百炼",
         "default": "qwen-plus",
         "models": [
             "qwen-plus", "qwen-max", "qwen-turbo", "qwen-long",
-            "qwen-vl-plus", "qwen-vl-max", "qwen3-32b", "qwen3-235b-a22b",
-            "qwen2.5-72b-instruct", "qwen2.5-vl-72b-instruct",
+            "qwen3-vl-plus", "qwen-vl-plus", "qwen-vl-max",
+            "qwen3-32b", "qwen3-235b-a22b", "qwen2.5-72b-instruct",
         ],
+        # 百炼的图像生成走原生 DashScope 接口，不是 OpenAI 兼容的 /images/generations
+        "image_api": "dashscope",
+        "vision": True,
+        "image_gen": True,
     },
     {
         "keywords": ["bigmodel", "zhipu", "glm"],
@@ -105,3 +112,27 @@ def all_models() -> list:
                 seen.append(m)
                 result.append(m)
     return result
+
+
+def provider_name(base_url) -> str:
+    """返回服务商名称；未识别时返回空字符串。"""
+    p = detect_provider(base_url)
+    return p["name"] if p else ""
+
+
+def supports_vision(base_url) -> bool:
+    """该服务商的默认模型是否支持图片输入（识别形象）。未知服务商按支持处理。"""
+    p = detect_provider(base_url)
+    return True if p is None else bool(p.get("vision", True))
+
+
+def supports_image_gen(base_url) -> bool:
+    """该服务商是否支持图像生成（AI 3D 重绘 / 动作帧）。未知服务商按支持处理。"""
+    p = detect_provider(base_url)
+    return True if p is None else bool(p.get("image_gen", True))
+
+
+def image_api(base_url) -> str:
+    """图像生成接口协议：dashscope（百炼原生）或 openai（/images/generations）。"""
+    p = detect_provider(base_url)
+    return (p or {}).get("image_api", "openai")

@@ -29,3 +29,9 @@ dist/
 # ---- 本机专用脚本（路径写死，不通用）----
 make_shortcut*.ps1
 check_shortcut*.ps1
+
+# ---- 临时/调试产物 ----
+_*.py
+_*.log
+_*.jpg
+_*.json

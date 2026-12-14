@@ -4,8 +4,13 @@ import random
 import sys
 import threading
 
-from PyQt5.QtCore import Qt, QTimer, QPoint, QPropertyAnimation, QEasingCurve, pyqtSignal
-from PyQt5.QtGui import QPixmap, QPainter, QColor, QFont, QIcon, QPen
+from PyQt5.QtCore import (
+    Qt, QTimer, QPoint, QPointF, QPropertyAnimation, QEasingCurve, pyqtSignal,
+)
+from PyQt5.QtGui import (
+    QPixmap, QPainter, QColor, QFont, QIcon, QPen, QBrush,
+    QRadialGradient, QTransform, QPolygonF,
+)
 from PyQt5.QtWidgets import (
     QWidget, QLabel, QApplication, QMenu, QAction, QVBoxLayout,
     QTextEdit, QLineEdit, QPushButton, QHBoxLayout, QDialog, QInputDialog,
@@ -282,13 +287,13 @@ class BehaviorProfile:
         self.shy = any(k in text for k in ["胆小", "害羞", "怕生", "怯", "内向"])
         self.cheerful = any(k in text for k in ["乐观", "开朗", "阳光", "乐天", "元气"])
 
-        # 活动间隔（毫秒）：越活跃间隔越短
+        # 活动间隔（毫秒）：别太久，桌面宠物得一直在动才有生命感
         if self.active:
-            self.activity_range = (12000, 22000)
+            self.activity_range = (4000, 8000)
         elif self.sleepy:
-            self.activity_range = (28000, 55000)
+            self.activity_range = (10000, 18000)
         else:
-            self.activity_range = (18000, 35000)
+            self.activity_range = (6000, 12000)
 
 
 class PetWindow(QWidget):
@@ -337,6 +342,8 @@ class PetWindow(QWidget):
         self._sx = 1.0         # 水平缩放（负值=翻转）
         self._sy = 1.0         # 垂直缩放
         self._offset_y = 0     # 内部垂直偏移
+        self._offset_x = 0.0   # 内部水平偏移
+        self._persp = 0.0      # 透视强度（-1~1，模拟侧身立体）
         self._flip = False     # 朝向（True=朝左）
         self._action = "breathe"
         self._action_elapsed = 0.0
@@ -349,8 +356,8 @@ class PetWindow(QWidget):
         )
         self.setAttribute(Qt.WA_TranslucentBackground)
 
-        # 按图片真实宽高比确定窗口尺寸，最长边 220px
-        self.display_w, self.display_h = self._fit_size(220)
+        # 按图片真实宽高比确定窗口尺寸，最长边 300px（太小会看不清细节）
+        self.display_w, self.display_h = self._fit_size(300)
         self.setFixedSize(self.display_w, self.display_h)
 
         # 气泡自动关闭定时器
@@ -436,7 +443,17 @@ class PetWindow(QWidget):
     def play_bone_action(self, action: str, duration_ms: int = 3000):
         """播放骨骼动画（纯本地，零 API）。action: walk/wave/jump/dance/idle。"""
         if not self._bone_parts:
-            self.show_bubble("还没有骨骼，先在主窗口「编辑骨骼」哦～")
+            # 没有框骨骼也能动：整图程序化动画兜底，保证每个动作都有明显反馈
+            if action == "walk":
+                self._random_walk()
+            elif action == "wave":
+                self.wave()
+            elif action == "dance":
+                self.dance()
+            elif action == "jump":
+                self.jump()
+            else:
+                self.sway()
             return
         self._bone_action = action
         self._bone_phase = 0.0
@@ -495,6 +512,7 @@ class PetWindow(QWidget):
             p = QPainter(self)
             p.setRenderHint(QPainter.SmoothPixmapTransform)
             p.setRenderHint(QPainter.Antialiasing)
+            self._paint_shadow(p)
             # 计算整体缩放（base_pixmap → 显示尺寸）
             scale_x = self.display_w / max(1, self.base_pixmap.width())
             scale_y = self.display_h / max(1, self.base_pixmap.height())
@@ -514,14 +532,49 @@ class PetWindow(QWidget):
         p = QPainter(self)
         p.setRenderHint(QPainter.SmoothPixmapTransform)
         p.setRenderHint(QPainter.Antialiasing)
-        cx = self.width() / 2.0
+
+        # 伪 3D 之一：脚下柔和投影，贴图才有"站在桌面上"的体积感
+        self._paint_shadow(p)
+
+        cx = self.width() / 2.0 + self._offset_x
         cy = self.height() / 2.0 + self._offset_y
         p.translate(cx, cy)
         p.rotate(self._angle)
         p.scale(self._sx, self._sy)
         p.translate(-pm.width() / 2.0, -pm.height() / 2.0)
+        # 伪 3D 之二：轻微透视，侧身/摇摆时头部横向收窄，像是在转角度
+        if abs(self._persp) > 0.01:
+            w, h = float(pm.width()), float(pm.height())
+            dx = self._persp * w * 0.06
+            src = QPolygonF([QPointF(0, 0), QPointF(w, 0),
+                             QPointF(w, h), QPointF(0, h)])
+            dst = QPolygonF([QPointF(dx, 0), QPointF(w + dx, 0),
+                             QPointF(w, h), QPointF(0, h)])
+            t = QTransform()
+            try:
+                if QTransform.quadToQuad(src, dst, t):
+                    p.setTransform(t, True)
+            except Exception:
+                pass
         p.drawPixmap(0, 0, pm)
         p.end()
+
+    def _paint_shadow(self, p):
+        """脚下椭圆投影（径向渐变硬边柔化），随缩放轻微变化。"""
+        sw = max(24.0, self.display_w * 0.66 * min(1.15, abs(self._sx) + 0.05))
+        cx = self.width() / 2.0 + self._offset_x
+        cy = self.height() * 0.94
+        grad = QRadialGradient(QPointF(cx, cy), sw / 2.0)
+        grad.setColorAt(0.0, QColor(15, 8, 35, 105))
+        grad.setColorAt(0.6, QColor(15, 8, 35, 45))
+        grad.setColorAt(1.0, QColor(15, 8, 35, 0))
+        p.save()
+        p.setPen(Qt.NoPen)
+        p.setBrush(QBrush(grad))
+        p.translate(cx, cy)
+        p.scale(1.0, 0.16)
+        p.drawEllipse(QPointF(0, 0), sw / 2.0, sw / 2.0)
+        p.restore()
 
     # ---------- 动画核心 ----------
     def _set_action(self, name, dur):
@@ -543,29 +596,37 @@ class PetWindow(QWidget):
     def _update_transform(self):
         t = self._action_elapsed
         self._offset_y = 0
+        self._offset_x = 0.0
+        self._persp = 0.0
         if self._action == "breathe":
-            # 呼吸：轻微缩放，周期 2.5s
-            s = 1.0 + 0.05 * math.sin(t * 2 * math.pi / 2500)
+            # 呼吸：轻微缩放 + 上下浮动，周期 2.5s
+            s = 1.0 + 0.035 * math.sin(t * 2 * math.pi / 2500)
             self._sx = s * self._flip_sign
             self._sy = s
             self._angle = 0.0
+            self._offset_y = 1.5 * math.sin(t * 2 * math.pi / 2500)
         elif self._action == "walk":
-            # 走路：左右摇摆 ±6°，周期 400ms
-            self._angle = 6.0 * math.sin(t * 2 * math.pi / 400)
+            # 走路：左右摇摆 ±10° + 上下颠 + 轻微侧身透视
+            self._angle = 10.0 * math.sin(t * 2 * math.pi / 400)
             self._sx = self._flip_sign
             self._sy = 1.0
+            self._offset_y = 2.5 * abs(math.sin(t * 2 * math.pi / 200))
+            self._persp = 0.45 * math.sin(t * 2 * math.pi / 800)
         elif self._action == "jump":
-            # 跳跃：先缩后放
-            prog = t / self._action_dur
-            self._sy = 1.0 + 0.08 * math.sin(prog * math.pi)
-            self._sx = self._flip_sign * self._sy
+            # 跳跃：先压扁再拉伸，身体抬高
+            prog = min(1.0, t / max(1, self._action_dur))
+            self._offset_y = -self.display_h * 0.12 * math.sin(prog * math.pi)
+            self._sy = 1.0 + 0.10 * math.sin(prog * math.pi)
+            self._sx = self._flip_sign * (1.0 - 0.05 * math.sin(prog * math.pi))
             self._angle = 0.0
         elif self._action == "turn":
-            # 转身：水平翻转 1→-1→1（cos 一个完整周期）
-            prog = t / self._action_dur
-            self._sx = self._flip_sign * math.cos(prog * 2 * math.pi)
+            # 转身：水平翻转 1→-1→1（cos 一个完整周期）+ 侧身透视
+            prog = min(1.0, t / max(1, self._action_dur))
+            c = math.cos(prog * 2 * math.pi)
+            self._sx = self._flip_sign * c
             self._sy = 1.0
             self._angle = 0.0
+            self._persp = -0.7 * c
         elif self._action == "sleep":
             # 打瞌睡：下沉 + 缓慢呼吸
             self._offset_y = 4
@@ -574,16 +635,26 @@ class PetWindow(QWidget):
             self._sy = s
             self._angle = 0.0
         elif self._action == "dance":
-            # 跳舞：大幅度摇摆 + 缩放律动
-            self._angle = 15.0 * math.sin(t * 2 * math.pi / 500)
-            s = 1.0 + 0.08 * math.sin(t * 2 * math.pi / 250)
+            # 跳舞：大幅度摇摆 + 缩放律动 + 弹跳
+            self._angle = 20.0 * math.sin(t * 2 * math.pi / 500)
+            s = 1.0 + 0.07 * math.sin(t * 2 * math.pi / 250)
             self._sx = s * self._flip_sign
             self._sy = s
-        elif self._action == "sway":
-            # 开心晃动：快速摇摆
-            self._angle = 12.0 * math.sin(t * 2 * math.pi / 300)
+            self._offset_y = 4.0 * abs(math.sin(t * 2 * math.pi / 500))
+            self._persp = 0.6 * math.sin(t * 2 * math.pi / 500)
+        elif self._action == "wave":
+            # 挥手（无骨骼时的整图版）：左右摆 + 侧倾，动作幅度大，一眼能看出在动
+            self._angle = 14.0 * math.sin(t * 2 * math.pi / 260)
             self._sx = self._flip_sign
             self._sy = 1.0
+            self._offset_x = self.display_w * 0.05 * math.sin(t * 2 * math.pi / 260)
+            self._persp = 0.5 * math.sin(t * 2 * math.pi / 260)
+        elif self._action == "sway":
+            # 开心晃动：快速摇摆
+            self._angle = 14.0 * math.sin(t * 2 * math.pi / 300)
+            self._sx = self._flip_sign
+            self._sy = 1.0
+            self._persp = 0.35 * math.sin(t * 2 * math.pi / 600)
 
     # ---------- 动作触发 ----------
     def _start_walk_anim(self, x, y):
@@ -618,6 +689,10 @@ class PetWindow(QWidget):
 
     def sway(self):
         self._set_action("sway", 900)
+
+    def wave(self):
+        """挥手：整图版（无需骨骼），左右快速摆动。"""
+        self._set_action("wave", 1600)
 
     def turn_around(self):
         self._set_action("turn", 2000)
@@ -767,7 +842,7 @@ class PetWindow(QWidget):
         act_walk.triggered.connect(self._random_walk)
         act_say = QAction("👋 打个招呼", self)
         act_say.triggered.connect(self.greet)
-        act_action = QAction("🎬 做动作…", self)
+        act_action = QAction("🎬 做动作（AI 生成帧）…", self)
         act_action.triggered.connect(self.request_action)
         act_close = QAction("🚪 关闭桌宠", self)
         act_close.triggered.connect(self._close_pet)

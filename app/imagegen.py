@@ -1,8 +1,52 @@
-"""图像生成：根据角色外观 + 动作描述，生成多帧动画（四肢动起来）。"""
+"""图像生成：3D 立体化重绘 + 动作帧生成。
+
+支持两种接口协议：
+- dashscope：阿里百炼原生 multimodal-generation（qwen-image 系列），支持参考图，
+  能把用户上传的形象重绘成 3D 卡通风，并生成同一角色的多帧动作。
+- openai：OpenAI 兼容的 /images/generations（仅文生图，无参考图）。
+"""
 import base64
-import io
 import json
+
 import requests
+
+DASHSCOPE_URL = (
+    "https://dashscope.aliyuncs.com/api/v1/services/aigc/multimodal-generation/generation"
+)
+
+# 忠实版：只加 3D 立体渲染，脸和头发尽量一比一复刻原图
+FAITHFUL_3D_PROMPT = (
+    "以参考图这张照片为唯一依据，重制成 3D 手办级别的立体人物："
+    "严格保留这个人的脸型轮廓、鼻梁高度与鼻头形状、鼻翼宽度、眼睛形状与眼角、"
+    "眉毛走向、嘴唇厚度与唇形、下颌线、发际线形状，以及每一缕头发的走向、长度和蓬松度，"
+    "还有肤色、服装款式与颜色。必须是同一个人、同一角度、同一构图。"
+    "禁止美颜、禁止换脸、禁止改发型、禁止年轻化、禁止加滤镜。"
+    "只加入立体渲染：柔和的顶部光与轮廓光、真实皮肤与毛呢布料质感、"
+    "鼻下与下巴与发梢的自投影。纯白色背景。"
+)
+
+# 卡通版：改成皮克斯 / 泡泡玛特那种更强的卡通立体风格
+CARTOON_3D_PROMPT = (
+    "把图中的角色重新绘制成高质量 3D 卡通渲染风格：圆润的立体体积、柔和的自投影、"
+    "清晰的材质高光和边缘受光，像皮克斯动画或泡泡玛特手办那种立体质感。"
+    "只画这个角色本身，忽略并删除原图里的任何界面、窗口、按钮、文字和边框。"
+    "背景必须是纯净的白色（#FFFFFF），角色正面、全身完整入镜，姿态自然放松。"
+    "严格保留原角色的颜色、造型比例、五官、发型与服饰，不要改变长相和配色。"
+)
+
+RESTYLE_3D_PROMPT = FAITHFUL_3D_PROMPT
+
+ACTION_PHASES = ["起始姿势", "动作中段", "动作高潮", "收尾姿势"]
+
+
+def _data_url(path: str) -> str:
+    with open(path, "rb") as f:
+        b64 = base64.b64encode(f.read()).decode()
+    return f"data:image/png;base64,{b64}"
+
+
+def _image_key(cfg) -> str:
+    return getattr(cfg, "image_api_key", "") or cfg.api_key
 
 
 def _post_json(url, headers, payload, timeout):
@@ -12,7 +56,6 @@ def _post_json(url, headers, payload, timeout):
     except requests.RequestException as e:
         raise ValueError(f"网络请求失败：{e}")
 
-    # HTTP 状态码错误（401/404/429/500 等）
     if r.status_code != 200:
         body = r.text[:200]
         raise ValueError(
@@ -20,83 +63,77 @@ def _post_json(url, headers, payload, timeout):
             f"请检查 Base URL 是否正确、API Key 是否有效、模型名是否支持。"
         )
 
-    # 响应不是合法 JSON（HTML 错误页 / 空内容）
     try:
         return r.json()
     except (json.JSONDecodeError, ValueError):
-        body = (r.text or "").strip()
-        snippet = body[:200]
+        snippet = (r.text or "").strip()[:200]
         raise ValueError(
             f"API 返回的不是有效 JSON（可能是端点不支持或返回了错误页）：\n{snippet}\n"
-            f"提示：图像生成需要服务商支持 OpenAI 兼容的 /images/generations 端点，"
-            f"且「图像模型」名要填对该服务商支持的模型。"
+            f"提示：图像生成需要服务商支持对应的图像接口，且「图像模型」名要填对。"
         )
 
 
-def generate_action_frames(cfg, action: str, n_frames: int = 4) -> list:
-    """生成同一角色做某动作的 n 帧图，返回 [bytes, ...]（每帧 PNG 字节）。
+def _dashscope_generate(cfg, prompt: str, ref_path: str = None) -> bytes:
+    """百炼原生接口生成一张图（可带参考图）。返回 PNG 字节。"""
+    content = []
+    if ref_path:
+        content.append({"image": _data_url(ref_path)})
+    content.append({"text": prompt})
 
-    通过图像生成 API（OpenAI 兼容 /images/generations）逐帧生成。
-    为尽量保持角色一致，prompt 中反复强调同一角色外观 + 全身 + 白底。
-    """
-    url = cfg.base_url.rstrip("/") + "/images/generations"
+    payload = {
+        "model": getattr(cfg, "image_model", "") or "qwen-image-3.0",
+        "input": {"messages": [{"role": "user", "content": content}]},
+    }
     headers = {
-        "Authorization": f"Bearer {cfg.api_key}",
+        "Authorization": f"Bearer {_image_key(cfg)}",
         "Content-Type": "application/json",
     }
 
-    appearance = cfg.appearance or cfg.species or "可爱的卡通角色"
-    frames = []
-    for i in range(n_frames):
-        # 帧描述：强调动作的不同阶段，让动画连贯
-        phase = ["起始姿势", "动作中段", "动作高潮", "动作收尾"][
-            min(i, 3) if n_frames <= 4 else i % 4
-        ]
-        prompt = (
-            f"一个{appearance}的卡通角色，正在{action}，{phase}。"
-            f"全身像，正面视角，四肢动作清晰，纯白色背景，"
-            f"角色外观、颜色、服装在所有帧中保持完全一致。"
-            f"风格：可爱的 Q 版卡通，简洁干净。"
-        )
-        payload = {
-            "model": cfg.image_model,
-            "prompt": prompt,
-            "n": 1,
-            "size": "1024x1024",
-            "response_format": "b64_json",
-        }
-        data = _post_json(url, headers, payload, 180)
+    try:
+        r = requests.post(DASHSCOPE_URL, headers=headers, json=payload, timeout=300)
+    except requests.RequestException as e:
+        raise ValueError(f"网络请求失败：{e}")
 
-        b64 = None
-        item = data.get("data", [{}])[0] if data.get("data") else {}
-        if item.get("b64_json"):
-            b64 = item["b64_json"]
-        elif item.get("url"):
-            # 部分服务返回 URL，需要下载
-            try:
-                img_resp = requests.get(item["url"], timeout=120)
-                img_resp.raise_for_status()
-                frames.append(img_resp.content)
-                continue
-            except requests.RequestException as e:
-                raise ValueError(f"下载生成图片失败：{e}")
-        if b64:
-            frames.append(base64.b64decode(b64))
+    if r.status_code != 200:
+        msg = r.text[:300]
+        try:
+            obj = r.json()
+            msg = obj.get("message") or obj.get("code") or msg
+        except Exception:
+            pass
+        raise ValueError(f"图像生成失败（HTTP {r.status_code}）：{msg}")
 
-    if len(frames) < n_frames:
-        raise ValueError(f"图像生成失败：仅生成 {len(frames)}/{n_frames} 帧")
-    return frames
+    data = r.json()
+    choices = data.get("output", {}).get("choices", [])
+    if not choices:
+        raise ValueError("图像生成没有返回结果：" + json.dumps(data, ensure_ascii=False)[:300])
+
+    parts = choices[0].get("message", {}).get("content", [])
+    url, b64 = "", ""
+    for p in parts:
+        if p.get("image"):
+            url = p["image"]
+        if p.get("b64_json"):
+            b64 = p["b64_json"]
+
+    if b64:
+        return base64.b64decode(b64)
+    if not url:
+        raise ValueError("图像生成没有返回图片数据")
+    img = requests.get(url, timeout=180)
+    img.raise_for_status()
+    return img.content
 
 
-def generate_single(cfg, prompt: str) -> bytes:
-    """生成单张图（备用）。返回 PNG 字节。"""
+def _openai_generate(cfg, prompt: str) -> bytes:
+    """OpenAI 兼容 /images/generations 生成一张图。"""
     url = cfg.base_url.rstrip("/") + "/images/generations"
     headers = {
-        "Authorization": f"Bearer {cfg.api_key}",
+        "Authorization": f"Bearer {_image_key(cfg)}",
         "Content-Type": "application/json",
     }
     payload = {
-        "model": cfg.image_model,
+        "model": getattr(cfg, "image_model", ""),
         "prompt": prompt,
         "n": 1,
         "size": "1024x1024",
@@ -107,7 +144,53 @@ def generate_single(cfg, prompt: str) -> bytes:
     if item.get("b64_json"):
         return base64.b64decode(item["b64_json"])
     if item.get("url"):
-        img_resp = requests.get(item["url"], timeout=120)
-        img_resp.raise_for_status()
-        return img_resp.content
+        img = requests.get(item["url"], timeout=180)
+        img.raise_for_status()
+        return img.content
     raise ValueError("图像生成失败：无返回数据")
+
+
+def _generate(cfg, prompt: str, ref_path: str = None) -> bytes:
+    api = getattr(cfg, "image_api", "openai")
+    if api == "dashscope":
+        return _dashscope_generate(cfg, prompt, ref_path)
+    return _openai_generate(cfg, prompt)
+
+
+def restyle_3d(cfg, src_path: str) -> bytes:
+    """把上传的形象重绘成 3D 立体形象（同一角色，只换渲染方式）。
+
+    cfg.restyle_style: faithful=忠实原图（默认，脸和头发变化最小），cartoon=更卡通的 3D 风。
+    """
+    style = getattr(cfg, "restyle_style", "faithful") or "faithful"
+    prompt = CARTOON_3D_PROMPT if style == "cartoon" else FAITHFUL_3D_PROMPT
+    return _generate(cfg, prompt, ref_path=src_path)
+
+
+def _action_prompt(action: str, i: int, total: int) -> str:
+    phase = ACTION_PHASES[min(i, len(ACTION_PHASES) - 1)] if total <= 4 \
+        else ACTION_PHASES[i % len(ACTION_PHASES)]
+    return (
+        f"画面中的角色保持完全相同的长相、配色、发型和服饰，"
+        f"做出「{action}」动作的第 {i + 1}/{total} 帧（{phase}）。"
+        "3D 卡通渲染风格，立体光影和自投影；纯白色背景；全身入镜，"
+        "同一视角、同一画幅比例，方便逐帧连成动画。"
+    )
+
+
+def generate_action_frames(cfg, action: str, n_frames: int = 4,
+                           ref_path: str = None) -> list:
+    """生成同一角色做某动作的 n 帧图，返回 [bytes, ...]（每帧 PNG 字节）。"""
+    frames = []
+    for i in range(n_frames):
+        frames.append(
+            _generate(cfg, _action_prompt(action, i, n_frames), ref_path=ref_path)
+        )
+    if len(frames) < n_frames:
+        raise ValueError(f"图像生成失败：仅生成 {len(frames)}/{n_frames} 帧")
+    return frames
+
+
+def generate_single(cfg, prompt: str, ref_path: str = None) -> bytes:
+    """生成单张图。返回 PNG 字节。"""
+    return _generate(cfg, prompt, ref_path=ref_path)

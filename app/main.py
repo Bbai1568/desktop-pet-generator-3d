@@ -8,7 +8,7 @@ from PyQt5.QtGui import QPixmap, QIcon, QFont, QColor, QPainter, QLinearGradient
 from PyQt5.QtWidgets import (
     QWidget, QLabel, QLineEdit, QPushButton, QVBoxLayout, QHBoxLayout,
     QFileDialog, QApplication, QTextEdit, QGroupBox, QFormLayout, QMessageBox,
-    QFrame, QCheckBox, QComboBox, QScrollArea, QSlider,
+    QFrame, QCheckBox, QComboBox, QScrollArea, QSlider, QRadioButton,
 )
 
 from . import config as cfgmod
@@ -336,17 +336,17 @@ def _field_label(text: str, parent) -> QLabel:
 
 
 class Worker(QThread):
-    """后台执行（可选识别）+ 抠图。"""
+    """后台执行：（可选）AI 3D 立体化重绘 → 抠图。"""
     finished_ok = pyqtSignal(dict)
     failed = pyqtSignal(str)
     stage = pyqtSignal(str)
 
-    def __init__(self, image_path, cfg, do_recognize, manual_info=None,
+    def __init__(self, image_path, cfg, do_stylize, manual_info=None,
                  pixelate=False, pixel_size=12, retro=False):
         super().__init__()
         self.image_path = image_path
         self.cfg = cfg
-        self.do_recognize = do_recognize
+        self.do_stylize = do_stylize
         self.manual_info = manual_info or {}
         self.pixelate = pixelate
         self.pixel_size = pixel_size
@@ -355,16 +355,30 @@ class Worker(QThread):
     def run(self):
         try:
             os.makedirs(cfgmod.CONFIG_DIR, exist_ok=True)
-            if self.do_recognize:
-                self.stage.emit("正在识别形象…")
-                info = recognizer.recognize(self.image_path, self.cfg)
-            else:
-                info = dict(self.manual_info)
+            info = dict(self.manual_info)
+            src_path = self.image_path
+
+            # 先让 AI 把这张图重绘成 3D 立体风格的角色（同一角色，只换画风）
+            if self.do_stylize:
+                from . import imagegen
+
+                # 第一步：先把原图抠成干净角色 + 纯白底，避免界面/背景被带进新图
+                self.stage.emit("正在提取角色（本地抠图）…")
+                ref_path = os.path.join(cfgmod.CONFIG_DIR, "_ref_white.png")
+                remover.make_white_reference(self.image_path, ref_path)
+
+                # 第二步：拿这张干净角色图，重画成有体积感、光影的 3D 立体风
+                self.stage.emit("正在重绘成 3D 立体形象（约 10~40 秒）…")
+                img_bytes = imagegen.restyle_3d(self.cfg, ref_path)
+                tmp_path = os.path.join(cfgmod.CONFIG_DIR, "_stylized.png")
+                with open(tmp_path, "wb") as f:
+                    f.write(img_bytes)
+                src_path = tmp_path
 
             stage = "正在生成像素风抠图…" if self.pixelate else "正在抠图…"
             self.stage.emit(stage)
             out_path = cfgmod.new_avatar_path()
-            remover.remove_background(self.image_path, out_path,
+            remover.remove_background(src_path, out_path,
                                       pixelate=self.pixelate,
                                       pixel_size=self.pixel_size,
                                       retro=self.retro)
@@ -383,7 +397,7 @@ class ActionWorker(QThread):
     stage = pyqtSignal(str)
 
     def __init__(self, cfg, action, n_frames=4, pixelate=False, pixel_size=12,
-                 retro=False):
+                 retro=False, ref_path=None):
         super().__init__()
         self.cfg = cfg
         self.action = action
@@ -391,12 +405,15 @@ class ActionWorker(QThread):
         self.pixelate = pixelate
         self.pixel_size = pixel_size
         self.retro = retro
+        self.ref_path = ref_path
 
     def run(self):
         from . import imagegen, remover
         try:
             self.stage.emit(f"正在生成「{self.action}」动作帧…")
-            raw_frames = imagegen.generate_action_frames(self.cfg, self.action, self.n_frames)
+            raw_frames = imagegen.generate_action_frames(
+                self.cfg, self.action, self.n_frames, ref_path=self.ref_path,
+            )
 
             self.stage.emit("正在抠图处理动作帧…")
             frames = []
@@ -590,7 +607,7 @@ class MainWindow(QWidget):
         ic.addWidget(self.img_label, 1)
 
         # 像素风格选项
-        self.chk_pixel = QCheckBox("🎮 像素风格", self)
+        self.chk_pixel = QCheckBox("像素风格", self)
         self.chk_pixel.setCursor(Qt.PointingHandCursor)
         self.chk_pixel.toggled.connect(self._toggle_pixel)
         ic.addWidget(self.chk_pixel)
@@ -643,18 +660,12 @@ class MainWindow(QWidget):
         pc.setSpacing(10)
         pc.addWidget(_card_title("② 角色设定", persona_card))
 
-        self.chk_recognize = QCheckBox("使用 AI 自动识别形象", self)
-        self.chk_recognize.setChecked(True)
-        self.chk_recognize.setCursor(Qt.PointingHandCursor)
-        self.chk_recognize.toggled.connect(self._toggle_manual)
-        pc.addWidget(self.chk_recognize)
-
-        hint = QLabel(
-            "若模型不支持图片输入，可取消勾选，手动填写角色设定。", self
+        self.hint_label = QLabel(
+            "填好名字 / 种类 / 性格就能生成。抠图纯本地完成，不需要 AI 识别。", self
         )
-        hint.setObjectName("Hint")
-        hint.setWordWrap(True)
-        pc.addWidget(hint)
+        self.hint_label.setObjectName("Hint")
+        self.hint_label.setWordWrap(True)
+        pc.addWidget(self.hint_label)
 
         self.manual_form = QFrame(self)
         mf = QFormLayout(self.manual_form)
@@ -672,33 +683,118 @@ class MainWindow(QWidget):
         mf.addRow(_field_label("名字", self), self.ed_name)
         mf.addRow(_field_label("种类", self), self.ed_species)
         mf.addRow(_field_label("性格", self), self.ed_personality)
-        self.manual_form.setVisible(False)
         pc.addWidget(self.manual_form)
 
+        # 生成方式放在下一张卡片里选（本地免费 / AI 精修 3D）
         # 编辑打招呼语
-        self.btn_greet = QPushButton("💬 编辑打招呼语…", self)
+        self.btn_greet = QPushButton("编辑打招呼语…", self)
         self.btn_greet.setObjectName("GhostBtn")
         self.btn_greet.setCursor(Qt.PointingHandCursor)
         self.btn_greet.clicked.connect(self._edit_greetings)
         pc.addWidget(self.btn_greet)
         right.addWidget(persona_card)
 
+        # ===== 生成方式：本地免费 / AI 精修 3D（可选）=====
+        mode_card = _card(self)
+        mc = QVBoxLayout(mode_card)
+        mc.setContentsMargins(18, 16, 18, 16)
+        mc.setSpacing(10)
+        mc.addWidget(_card_title("③ 生成方式", mode_card))
+
+        self.rb_local = QRadioButton("本地快速生成（免费）", self)
+        self.rb_local.setCursor(Qt.PointingHandCursor)
+        self.rb_local.setToolTip("只用本地抠图，几秒出图，不花钱；角色保持原图的平面感觉。")
+        self.rb_ai = QRadioButton("AI 精修成 3D 立体（更精致）", self)
+        self.rb_ai.setCursor(Qt.PointingHandCursor)
+        self.rb_ai.setToolTip(
+            "先用 AI 把角色重画成有体积、光影和投影的立体形象，再抠图当桌宠。需要填百炼 Key。"
+        )
+
+        mrow = QVBoxLayout()
+        mrow.setSpacing(8)
+        mrow.addWidget(self.rb_local)
+        mrow.addWidget(self.rb_ai)
+        mc.addLayout(mrow)
+
+        # 重绘风格：忠实原样（脸、头发尽量还原）/ 3D 卡通（更动漫）
+        srow = QHBoxLayout()
+        srow.setSpacing(8)
+        srow.addWidget(_field_label("重绘风格", self))
+        self.cb_style = QComboBox(self)
+        self.cb_style.setCursor(Qt.PointingHandCursor)
+        self.cb_style.addItem("忠实原样（脸和头发更还原）", "faithful")
+        self.cb_style.addItem("3D 卡通（更动漫、更夸张）", "cartoon")
+        cur_style = getattr(self.cfg, "restyle_style", "faithful") or "faithful"
+        idx = self.cb_style.findData(cur_style)
+        if idx >= 0:
+            self.cb_style.setCurrentIndex(idx)
+        srow.addWidget(self.cb_style, 1)
+        mc.addLayout(srow)
+
+        self.mode_hint = QLabel("", self)
+        self.mode_hint.setObjectName("Hint")
+        self.mode_hint.setWordWrap(True)
+        self.mode_hint.setOpenExternalLinks(True)
+        mc.addWidget(self.mode_hint)
+
+        if bool(getattr(self.cfg, "stylize3d", False)):
+            self.rb_ai.setChecked(True)
+        else:
+            self.rb_local.setChecked(True)
+        self.rb_local.toggled.connect(self._on_mode_change)
+        self.rb_ai.toggled.connect(self._on_mode_change)
+        right.addWidget(mode_card)
+
         # API 配置
         api_card = _card(self)
         ac = QVBoxLayout(api_card)
         ac.setContentsMargins(18, 16, 18, 16)
         ac.setSpacing(10)
-        ac.addWidget(_card_title("③ AI 配置（聊天/动作生成）", api_card))
+        head = QHBoxLayout()
+        head.setSpacing(8)
+        head.addWidget(_card_title("④ AI 配置（可选）", api_card))
+        head.addStretch(1)
+        self.ai_state = QLabel("未填写", api_card)
+        self.ai_state.setObjectName("BadgeOff")
+        head.addWidget(self.ai_state)
+        ac.addLayout(head)
+
+        self.api_tip = QLabel(
+            "不填也能用：本地抠图，免费、纯平面。<br>"
+            "填了阿里百炼的 Key，效果明显更好：角色会被重画成 3D 立体，还能陪你聊天、做动作。",
+            api_card,
+        )
+        self.api_tip.setObjectName("Hint")
+        self.api_tip.setWordWrap(True)
+        self.api_tip.setOpenExternalLinks(True)
+        ac.addWidget(self.api_tip)
+
+        self.btn_api_toggle = QPushButton("展开配置 ▾", self)
+        self.btn_api_toggle.setObjectName("GhostBtn")
+        self.btn_api_toggle.setCursor(Qt.PointingHandCursor)
+        self.btn_api_toggle.clicked.connect(self._toggle_api_body)
+        ac.addWidget(self.btn_api_toggle)
+
+        self.api_body = QFrame(self)
+        ab = QVBoxLayout(self.api_body)
+        ab.setContentsMargins(0, 0, 0, 0)
+        ab.setSpacing(10)
+
+        self.btn_use_deepseek = QPushButton("填入百炼默认配置", self)
+        self.btn_use_deepseek.setObjectName("GhostBtn")
+        self.btn_use_deepseek.setCursor(Qt.PointingHandCursor)
+        self.btn_use_deepseek.clicked.connect(self._use_default_provider)
+        ab.addWidget(self.btn_use_deepseek)
 
         form = QFormLayout()
         form.setSpacing(8)
         form.setLabelAlignment(Qt.AlignRight | Qt.AlignVCenter)
 
         self.ed_base = QLineEdit(self.cfg.base_url, self)
-        self.ed_base.setPlaceholderText("https://api.openai.com/v1")
+        self.ed_base.setPlaceholderText("https://api.deepseek.com/v1")
         self.ed_key = QLineEdit(self.cfg.api_key, self)
         self.ed_key.setEchoMode(QLineEdit.Password)
-        self.ed_key.setPlaceholderText("sk-...")
+        self.ed_key.setPlaceholderText("sk-...（百炼控制台创建，不填也能生成）")
 
         # 模型用可编辑下拉框：预置所有服务商的最新模型，也能手动输入
         from . import providers
@@ -710,12 +806,24 @@ class MainWindow(QWidget):
         self.ed_model.setCursor(Qt.PointingHandCursor)
 
         # Base URL 变化时自动识别服务商并推荐默认模型
-        self.ed_base.editingFinished.connect(self._auto_pick_model)
+        self.ed_base.editingFinished.connect(self._on_base_changed)
 
         form.addRow(_field_label("Base URL", self), self.ed_base)
         form.addRow(_field_label("API Key", self), self.ed_key)
         form.addRow(_field_label("聊天模型", self), self.ed_model)
-        ac.addLayout(form)
+
+        self.ed_image_model = QLineEdit(getattr(self.cfg, "image_model", ""), self)
+        self.ed_image_model.setPlaceholderText("qwen-image-3.0（3D 重绘 / 动作帧用）")
+        form.addRow(_field_label("图像模型", self), self.ed_image_model)
+        ab.addLayout(form)
+
+        # 当前服务商能力说明（DeepSeek 只支持聊天，没有图像能力）
+        self.cap_label = QLabel("", api_card)
+        self.cap_label.setObjectName("Hint")
+        self.cap_label.setWordWrap(True)
+        self.cap_label.setOpenExternalLinks(True)
+        ab.addWidget(self.cap_label)
+        ac.addWidget(self.api_body)
         right.addWidget(api_card)
 
         # 生成结果
@@ -723,7 +831,7 @@ class MainWindow(QWidget):
         rc = QVBoxLayout(self.result_card)
         rc.setContentsMargins(18, 16, 18, 16)
         rc.setSpacing(8)
-        rc.addWidget(_card_title("④ 生成结果", self.result_card))
+        rc.addWidget(_card_title("⑤ 生成结果", self.result_card))
         self.result_text = QTextEdit(self)
         self.result_text.setObjectName("ResultBox")
         self.result_text.setReadOnly(True)
@@ -750,7 +858,7 @@ class MainWindow(QWidget):
         hc = QVBoxLayout(hist_card)
         hc.setContentsMargins(18, 14, 18, 14)
         hc.setSpacing(8)
-        hc.addWidget(_card_title("⑤ 历史桌宠", hist_card))
+        hc.addWidget(_card_title("⑥ 历史桌宠", hist_card))
 
         self.cb_history = QComboBox(self)
         self.cb_history.setCursor(Qt.PointingHandCursor)
@@ -765,14 +873,14 @@ class MainWindow(QWidget):
         self.btn_load.clicked.connect(self._load_history_pet)
         hrow.addWidget(self.btn_load, 1)
 
-        self.btn_del = QPushButton("🗑 删除", self)
+        self.btn_del = QPushButton("删除", self)
         self.btn_del.setObjectName("GhostBtn")
         self.btn_del.setCursor(Qt.PointingHandCursor)
         self.btn_del.clicked.connect(self._delete_history_pet)
         hrow.addWidget(self.btn_del, 1)
         hc.addLayout(hrow)
 
-        self.btn_bone = QPushButton("✂️ 编辑骨骼（让四肢动起来）", self)
+        self.btn_bone = QPushButton("编辑骨骼（让四肢动起来）", self)
         self.btn_bone.setObjectName("GhostBtn")
         self.btn_bone.setCursor(Qt.PointingHandCursor)
         self.btn_bone.clicked.connect(self._edit_bones_from_main)
@@ -795,10 +903,15 @@ class MainWindow(QWidget):
         # 刷新历史列表
         self._refresh_history()
 
-    # ---------------------------------------------------------------- 逻辑
-    def _toggle_manual(self, checked):
-        self.manual_form.setVisible(not checked)
+        # 有没有填 Key 决定能不能用 AI：填了就亮「已填写」，不填也能本地生成
+        self.ed_key.textChanged.connect(self._sync_provider_ui)
+        self._sync_provider_ui()
+        self.api_body.setVisible(bool(self.ed_key.text().strip()))
+        self.btn_api_toggle.setText(
+            "收起配置 ▴" if self.ed_key.text().strip() else "展开配置 ▾"
+        )
 
+    # ---------------------------------------------------------------- 逻辑
     def _toggle_pixel(self, checked):
         self.pixel_box.setVisible(checked)
         self._update_pixel_preview()
@@ -845,14 +958,13 @@ class MainWindow(QWidget):
             if self.chk_pixel.isChecked():
                 self._update_pixel_preview()
 
-    def _auto_pick_model(self):
-        """Base URL 变化时，自动识别服务商并推荐默认聊天模型。"""
+    def _on_base_changed(self):
+        """Base URL 变化时，自动识别服务商、推荐默认聊天模型，并同步能力提示。"""
         from . import providers
         base = self.ed_base.text().strip()
         prov = providers.detect_provider(base)
         if prov:
             # 把该服务商的模型加到下拉框顶部（如果还没有）
-            cur = self.ed_model.currentText().strip()
             for m in prov["models"]:
                 if self.ed_model.findText(m) < 0:
                     self.ed_model.addItem(m)
@@ -860,11 +972,111 @@ class MainWindow(QWidget):
             self._set_status(f"已识别服务商：{prov['name']}，推荐模型 {prov['default']}", "done")
         else:
             self._set_status("未识别出服务商，请手动选择模型", "")
+        self._sync_provider_ui()
+
+    def _toggle_api_body(self):
+        """展开/收起 AI 配置。不展开也能生成，只是走本地抠图。"""
+        show = not self.api_body.isVisible()
+        self.api_body.setVisible(show)
+        self.btn_api_toggle.setText("收起配置 ▴" if show else "展开配置 ▾")
+
+    def _on_mode_change(self, *_):
+        ai = self.rb_ai.isChecked()
+        if hasattr(self, "cb_style"):
+            self.cb_style.setEnabled(ai)
+        if ai:
+            self.mode_hint.setText(
+                "AI 精修：先用百炼把角色重画成 3D 立体形象（有体积、光影和投影），再抠图当桌宠；"
+                "每次约 20~60 秒，按百炼用量计费。默认「忠实原样」，脸和头发尽量不改。"
+            )
+        else:
+            self.mode_hint.setText(
+                "本地快速：直接抠图 + 本地动画，几秒出图、不花钱，角色偏平面。"
+                "想要立体感，就填上④里的百炼 Key，再选「AI 精修」。"
+            )
+
+    def _sync_provider_ui(self):
+        """按「有没有填 Key + 服务商能力」刷新状态徽章、精修选项和说明文案。"""
+        from . import providers
+        base = self.ed_base.text().strip()
+        has_key = bool(self.ed_key.text().strip())
+        name = providers.provider_name(base)
+        image_gen = providers.supports_image_gen(base)
+
+        if has_key:
+            self.ai_state.setText("已填写")
+            self.ai_state.setStyleSheet(
+                "color:#047857; background:#d1fae5; border-radius:8px;"
+                "padding:2px 10px; font-size:13px; font-weight:700;"
+            )
+        else:
+            self.ai_state.setText("未填写")
+            self.ai_state.setStyleSheet(
+                "color:#6b7280; background:#f3f4f6; border-radius:8px;"
+                "padding:2px 10px; font-size:13px; font-weight:700;"
+            )
+
+        # AI 精修要有 Key，而且这个服务商得能生图
+        can_ai = has_key and image_gen
+        self.rb_ai.setEnabled(can_ai)
+        self.rb_ai.setText(
+            "AI 精修成 3D 立体（更精致）" if can_ai
+            else "AI 精修成 3D 立体（先填一个能生图的 Key）"
+        )
+        if not can_ai and self.rb_ai.isChecked():
+            self.rb_local.setChecked(True)
+
+        stylize_txt = ("　✅ 3D 立体重绘" if image_gen else "　❌ 3D 重绘（该服务商不支持生图）")
+        image_txt = ("　✅ 动作帧" if image_gen else "　❌ 动作帧（用右键本地动画代替）")
+        tip = ""
+        if name and "百炼" in name:
+            tip = ('　取 Key：<a href="https://bailian.console.aliyun.com/">'
+                   'bailian.console.aliyun.com</a>')
+        elif name == "DeepSeek":
+            tip = ('　取 Key：<a href="https://platform.deepseek.com/api_keys">'
+                   'platform.deepseek.com/api_keys</a>')
+
+        if has_key:
+            self.cap_label.setText(
+                f"聊天模型服务商：<b>{name or '未识别'}</b>　✅ 聊天{stylize_txt}{image_txt}{tip}"
+            )
+        else:
+            self.cap_label.setText(
+                "还没填 Key：现在也能生成，只是本地抠图（免费、纯平面）。"
+                "填上百炼 Key 后，聊天和 AI 精修都能用。"
+            )
+        self._on_mode_change()
+
+    def _use_default_provider(self):
+        """一键填入百炼默认配置（只填地址/模型，Key 仍由用户自己粘）。"""
+        self.ed_base.setText("https://dashscope.aliyuncs.com/compatible-mode/v1")
+        if self.ed_model.findText("qwen-plus") < 0:
+            self.ed_model.addItem("qwen-plus")
+        self.ed_model.setCurrentText("qwen-plus")
+        self.ed_image_model.setText("qwen-image-3.0")
+        self._sync_provider_ui()
+        if self.rb_ai.isEnabled():
+            self.rb_ai.setChecked(True)
+        self._set_status("已填入百炼默认配置，把 Key 粘到下框就能用", "done")
 
     def _current_cfg(self):
+        from . import providers
         self.cfg.base_url = self.ed_base.text().strip()
         self.cfg.api_key = self.ed_key.text().strip()
-        self.cfg.model = self.ed_model.currentText().strip()
+        raw_model = self.ed_model.currentText().strip()
+        # DeepSeek 只有 deepseek-chat / deepseek-reasoner，填别的模型名会直接报错，自动纠正
+        prov = providers.detect_provider(self.cfg.base_url)
+        if prov and prov["name"] == "DeepSeek" and raw_model not in prov["models"]:
+            raw_model = prov["default"]
+            self.ed_model.setCurrentText(raw_model)
+            self._set_status(
+                f"DeepSeek 不支持该模型，已自动改用 {raw_model}", "done"
+            )
+        self.cfg.model = raw_model
+        self.cfg.image_model = self.ed_image_model.text().strip()
+        self.cfg.image_api = providers.image_api(self.cfg.base_url)
+        self.cfg.stylize3d = self.rb_ai.isChecked()
+        self.cfg.restyle_style = (self.cb_style.currentData() or "faithful")
         return self.cfg
 
     def _set_status(self, text, kind=""):
@@ -879,24 +1091,12 @@ class MainWindow(QWidget):
             QMessageBox.warning(self, "提示", "请先选择图片")
             return
         cfg = self._current_cfg()
-        do_recognize = self.chk_recognize.isChecked()
-
-        if do_recognize:
-            if not cfg.api_key:
-                QMessageBox.warning(
-                    self, "提示",
-                    "自动识别形象需要填写 API Key。\n"
-                    "如果你的模型不支持图片，请取消勾选「AI 自动识别」后手动填写角色设定。",
-                )
-                return
-            manual_info = None
-        else:
-            manual_info = {
-                "name": self.ed_name.text().strip() or "小宠物",
-                "species": self.ed_species.text().strip(),
-                "personality": self.ed_personality.text().strip(),
-                "appearance": "",
-            }
+        manual_info = {
+            "name": self.ed_name.text().strip() or "小宠物",
+            "species": self.ed_species.text().strip(),
+            "personality": self.ed_personality.text().strip(),
+            "appearance": "",
+        }
 
         cfgmod.save_config(cfg)
 
@@ -906,7 +1106,20 @@ class MainWindow(QWidget):
 
         pixelate = self.chk_pixel.isChecked()
         pixel_size = self.pixel_slider.value()
-        self.worker = Worker(self.image_path, cfg, do_recognize, manual_info,
+        do_stylize = self.rb_ai.isChecked()
+
+        if do_stylize and not cfg.api_key:
+            QMessageBox.warning(
+                self, "提示",
+                "「AI 精修成 3D 立体」要先填百炼 Key。\n"
+                "不想用 AI 的话，选「本地快速生成」，直接抠图也能用（免费、纯平面）。",
+            )
+            self.btn_gen.setEnabled(True)
+            self.btn_pick.setEnabled(True)
+            self._set_status("", "")
+            return
+
+        self.worker = Worker(self.image_path, cfg, do_stylize, manual_info,
                              pixelate=pixelate, pixel_size=pixel_size, retro=True)
         self.worker.stage.connect(lambda s: self._set_status(s, "running"))
         self.worker.finished_ok.connect(self._on_done)
@@ -1026,6 +1239,16 @@ class MainWindow(QWidget):
             )
             return
 
+        # DeepSeek 等纯文本服务商没有图像生成接口：直接用本地骨骼动画，别让它报错
+        from . import providers
+        if not providers.supports_image_gen(cfg.base_url):
+            name = providers.provider_name(cfg.base_url) or "当前服务商"
+            self._pet.show_bubble(
+                f"{name} 没有图像生成接口，做不了 AI 动作帧～\n"
+                "右键选「走路 / 挥手 / 跳舞」是纯本地骨骼动画，一样能动。"
+            )
+            return
+
         # 防止重复启动 worker
         if getattr(self, "_action_worker_running", False):
             self._pet.show_bubble("正在生成动作，稍等一下哦～")
@@ -1039,6 +1262,7 @@ class MainWindow(QWidget):
         self.action_worker = ActionWorker(
             cfg, action, n_frames=4, pixelate=pixelate,
             pixel_size=pixel_size, retro=True,
+            ref_path=getattr(self, "image_path", None),
         )
         self._action_worker_running = True
         self.action_worker.stage.connect(lambda s: self._set_status(s, "running"))

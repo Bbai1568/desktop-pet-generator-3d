@@ -12,10 +12,16 @@ AVATAR_DIR = os.path.join(CONFIG_DIR, "avatars")
 
 @dataclass
 class Config:
-    base_url: str = "https://api.openai.com/v1"
+    # 默认预置阿里百炼：聊天 qwen-plus，图像生成 qwen-image-3.0
+    # 图像生成用来把上传的形象重绘成 3D 立体风格，以及生成动作帧
+    base_url: str = "https://dashscope.aliyuncs.com/compatible-mode/v1"
     api_key: str = ""
-    model: str = "gpt-4o-mini"          # 视觉/聊天通用模型
-    image_model: str = "gpt-image-1"    # 图像生成模型（生成动作帧用）
+    model: str = "qwen-plus"                # 聊天模型
+    image_model: str = "qwen-image-3.0"     # 图像模型（3D 重绘 / 动作帧）
+    image_api: str = "dashscope"            # 图像接口协议：dashscope / openai
+    image_api_key: str = ""                 # 留空则复用 api_key
+    stylize3d: bool = True                  # 生成时先重绘成 3D 立体风格
+    restyle_style: str = "faithful"         # 重绘风格：faithful=忠实原样 / cartoon=更卡通
     # 识别结果（人设）
     name: str = "小宠物"
     species: str = ""
